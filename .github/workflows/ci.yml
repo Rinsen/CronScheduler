@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+# Cancel superseded runs for the same ref (e.g. new commits on a PR).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+
+jobs:
+  build-test-pack:
+    name: Build, test & pack (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # Keep going so one OS failure doesn't mask the others.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          # Matches global.json (11.0.101, rollForward: latestFeature).
+          dotnet-version: 11.0.101
+
+      - name: Restore
+        run: dotnet restore CronScheduler.sln
+
+      - name: Build (Release)
+        # TreatWarningsAsErrors + the AOT/trim analyzer are enabled via
+        # Directory.Build.props, so a clean build also verifies trim/AOT safety.
+        run: dotnet build CronScheduler.sln -c Release --no-restore
+
+      - name: Test (Release)
+        run: dotnet test CronScheduler.sln -c Release --no-build
+
+      - name: Pack (Release)
+        run: dotnet pack CronScheduler.sln -c Release --no-build
