@@ -1,13 +1,10 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
+﻿namespace Rinsen.CronScheduler;
 
-namespace Rinsen.CronScheduler
+/// <summary>
+/// A job that can be executed by a <see cref="Scheduler"/> or <see cref="JobHandler"/>.
+/// </summary>
+public interface ICronJob
 {
-    public interface ICronJob
-    {
-        Task RunJob(CancellationToken cancellationToken);
-    }
+    /// <summary>Executes the job. Must observe <paramref name="cancellationToken"/>.</summary>
+    Task RunJob(CancellationToken cancellationToken);
 }

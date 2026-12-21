@@ -1,181 +1,309 @@
-﻿using Microsoft.Extensions.Logging;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
+﻿using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
 
-namespace Rinsen.CronScheduler
+namespace Rinsen.CronScheduler;
+
+/// <summary>
+/// A cron scheduler. Tasks are scheduled by cron expression and executed when their
+/// next occurrence is reached.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The current time is read from a <see cref="TimeProvider"/> and interpreted as wall-clock time
+/// in <see cref="TimeZone"/> (default <see cref="TimeZoneInfo.Local"/>). Waits are scheduled
+/// through <see cref="TimeProvider.CreateTimer"/>, so tests can use a fake
+/// <see cref="TimeProvider"/> that drives its timers from a manually advanced clock for
+/// deterministic behavior.
+/// </para>
+/// <para>
+/// Missed occurrences (for example after a long pause) are skipped, not replayed. A task whose
+/// previous execution is still running when its next occurrence is due is skipped
+/// (skip-on-overlap). One failing task does not affect other tasks or the scheduler loop.
+/// </para>
+/// </remarks>
+public sealed class Scheduler : IScheduler, IAsyncDisposable
 {
-    public class Scheduler : IScheduler
+    private readonly ConcurrentDictionary<Guid, ScheduledTask> _tasks = new();
+    private readonly TimeProvider _timeProvider;
+    private readonly TimeZoneInfo _timeZone;
+    private readonly ILogger<Scheduler> _logger;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly object _wakeLock = new();
+    private TaskCompletionSource<bool> _wakeTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _runState;
+
+    public Scheduler(TimeProvider timeProvider, ILogger<Scheduler> logger, TimeZoneInfo? timeZone = null)
     {
-        private readonly List<ScheduledTask> _scheduledTasks = new List<ScheduledTask>();
-        private readonly CronParser _cronParser;
-        private readonly ICronDateTimeService _cronDateTimeService;
-        private readonly ILogger<Scheduler> _logger;
-        private readonly TimeSpan MINUTE = new TimeSpan(0, 1, 0);
-        private CancellationTokenSource _localCancellationTokenSource = new CancellationTokenSource();
-        private CancellationToken _externalCancellationToken;
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(logger);
 
-        public Scheduler(CronParser cronParser,
-            ICronDateTimeService cronDateTimeService,
-            ILogger<Scheduler> logger)
+        _timeProvider = timeProvider;
+        _logger = logger;
+        _timeZone = timeZone ?? TimeZoneInfo.Local;
+    }
+
+    public Guid ScheduleTask(string cronExpression, Action<CancellationToken> action)
+    {
+        var id = Guid.NewGuid();
+        ScheduleTask(id, cronExpression, action);
+        return id;
+    }
+
+    public void ScheduleTask(Guid id, string cronExpression, Action<CancellationToken> action)
+        => AddTask(id, cronExpression, action, null);
+
+    public Guid ScheduleTask(string cronExpression, Func<CancellationToken, Task> func)
+    {
+        var id = Guid.NewGuid();
+        ScheduleTask(id, cronExpression, func);
+        return id;
+    }
+
+    public void ScheduleTask(Guid id, string cronExpression, Func<CancellationToken, Task> func)
+        => AddTask(id, cronExpression, null, func);
+
+    private void AddTask(Guid id, string cronExpression, Action<CancellationToken>? action, Func<CancellationToken, Task>? actionTask)
+    {
+        if (action is null && actionTask is null)
         {
-            _cronParser = cronParser;
-            _cronDateTimeService = cronDateTimeService;
-            _logger = logger;
+            throw new ArgumentException("Either action or actionTask must be provided.", nameof(action));
         }
 
-        public void ScheduleTask(Guid id, string cronExpression, Func<CancellationToken, Task> func)
+        var expression = CronParser.Parse(cronExpression);
+        if (!_tasks.TryAdd(id, new ScheduledTask(id, expression, action, actionTask)))
         {
-            var expression = _cronParser.Parse(cronExpression);
-
-            var scheduledTask = new ScheduledTask(id, expression, func);
-
-            _scheduledTasks.Add(scheduledTask);
-        }
-        public Guid ScheduleTask(string cronExpression, Func<CancellationToken, Task> func)
-        {
-            var id = Guid.NewGuid();
-
-            ScheduleTask(id, cronExpression, func);
-
-            return id;
+            throw new ArgumentException($"A task with id {id} is already scheduled.", nameof(id));
         }
 
-        public void ScheduleTask(Guid id, string cronExpression, Action<CancellationToken> action)
+        SignalWakeUp();
+    }
+
+    public bool UnscheduleTask(Guid id)
+    {
+        var removed = _tasks.TryRemove(id, out _);
+        if (removed)
         {
-            var expression = _cronParser.Parse(cronExpression);
-
-            var scheduledTask = new ScheduledTask(id, expression, action);
-
-            _scheduledTasks.Add(scheduledTask);
+            SignalWakeUp();
         }
 
-        public Guid ScheduleTask(string cronExpression, Action<CancellationToken> action)
+        return removed;
+    }
+
+    public void ChangeSchedule(Guid id, string cronExpression)
+    {
+        if (!_tasks.TryGetValue(id, out var task))
         {
-            var id = Guid.NewGuid();
-
-            ScheduleTask(id, cronExpression, action);
-
-            return id;
+            throw new KeyNotFoundException($"No task with id {id} is scheduled.");
         }
 
-        public async Task RunAsync(CancellationToken cancellationToken)
-        {
-            _externalCancellationToken = cancellationToken;
-            _externalCancellationToken.Register(() => _localCancellationTokenSource.Cancel());
-            List<Guid> lowestIds = new List<Guid>();
+        task.SetCronExpression(CronParser.Parse(cronExpression));
+        SignalWakeUp();
+    }
 
-            while (!cancellationToken.IsCancellationRequested)
+    public void ChangeSchedules(IEnumerable<ScheduleItem> scheduleChanges)
+    {
+        ArgumentNullException.ThrowIfNull(scheduleChanges);
+
+        foreach (var change in scheduleChanges)
+        {
+            ChangeSchedule(change.Id, change.CronExpression);
+        }
+    }
+
+    public Task RunAsync(CancellationToken cancellationToken)
+    {
+        // The already-running guard is outside the async body so it throws synchronously
+        // (fail-fast) rather than being captured into the returned Task.
+        if (Interlocked.Exchange(ref _runState, 1) == 1)
+        {
+            throw new InvalidOperationException("The scheduler is already running. Stop it before starting another loop.");
+        }
+
+        return RunLoopAsync(cancellationToken);
+    }
+
+    private async Task RunLoopAsync(CancellationToken cancellationToken)
+    {
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cts.Token);
+        var token = linkedCts.Token;
+
+        try
+        {
+            while (!token.IsCancellationRequested)
             {
-                var lowestNextTimeToRun = GetScheduledTasksToRunAndHowLongToWait(lowestIds);
+                var now = NowInZone();
 
-                var timeToWait = lowestNextTimeToRun.Subtract(_cronDateTimeService.GetNow());
+                var nextRuns = new List<(Guid Id, DateTime Next)>();
+                DateTime? dueTime = null;
 
-                var continueExecution = await Task.Delay((int)Math.Min(int.MaxValue, timeToWait.TotalMilliseconds), _localCancellationTokenSource.Token).ContinueWith(task =>
+                foreach (var task in _tasks.Values)
                 {
-                    if (cancellationToken.IsCancellationRequested)
+                    var next = task.CronExpression.GetNextTimeToRun(now);
+                    if (next is { } nextValue)
                     {
-                        return false;
-                    }
-                    return true;
-                });
-
-                if (!continueExecution)
-                    return;
-
-                var startTime = _cronDateTimeService.GetNow();
-                foreach (var scheduledTask in _scheduledTasks.Where(m => lowestIds.Contains(m.Id)))
-                {
-                    if (_localCancellationTokenSource.IsCancellationRequested)
-                        break;
-
-                    try
-                    {
-                        if (scheduledTask.Action is object)
+                        nextRuns.Add((task.Id, nextValue));
+                        if (dueTime is null || nextValue < dueTime.Value)
                         {
-                            scheduledTask.Action.Invoke(_localCancellationTokenSource.Token);
+                            dueTime = nextValue;
                         }
-
-                        if (scheduledTask.ActionTask is object)
-                        {
-                            await scheduledTask.ActionTask.Invoke(_localCancellationTokenSource.Token);
-                        }
-                    }
-                    catch (Exception e)
-                    {
-                        _logger.LogError(e, "Failed to execute action");
                     }
                 }
-                if (_cronDateTimeService.GetNow() - startTime > MINUTE)
+
+                if (dueTime is null)
                 {
-                    _logger.LogWarning("Execution took more than one minute");
-                }
-            }
-        }
-
-        private DateTime GetScheduledTasksToRunAndHowLongToWait(List<Guid> lowestIds)
-        {
-            var lowestNextTimeToRun = DateTime.MaxValue;
-            lowestIds.Clear();
-
-            foreach (var scheduledTask in _scheduledTasks)
-            {
-                var nextTimeToRun = scheduledTask.CronExpression.GetNextTimeToRun();
-
-                if (nextTimeToRun == default)
+                    // No tasks with a future occurrence: wait until one is added, a schedule
+                    // changes, or the scheduler is stopped.
+                    await WaitAsync(Timeout.InfiniteTimeSpan, token);
                     continue;
-
-                if (nextTimeToRun < lowestNextTimeToRun)
-                {
-                    lowestIds.Clear();
-                    lowestIds.Add(scheduledTask.Id);
-                    lowestNextTimeToRun = (DateTime)nextTimeToRun;
                 }
-                else if (nextTimeToRun == lowestNextTimeToRun)
+
+                var delay = dueTime.Value - now;
+                if (delay > TimeSpan.Zero)
                 {
-                    lowestIds.Add(scheduledTask.Id);
+                    var delayElapsed = await WaitAsync(delay, token);
+                    if (!delayElapsed)
+                    {
+                        continue; // Woken early (schedule changed): recompute.
+                    }
+                }
+
+                var nowAfterWait = NowInZone();
+                var dueIds = nextRuns.Where(run => run.Next <= nowAfterWait).Select(run => run.Id).ToList();
+                if (dueIds.Count == 0)
+                {
+                    continue;
+                }
+
+                var jobs = dueIds
+                    .Select(id => _tasks.TryGetValue(id, out var task) ? task : null)
+                    .Where(task => task is not null)
+                    .Cast<ScheduledTask>()
+                    .ToList();
+
+                // Fire the jobs without waiting for them to finish: a long-running job must not
+                // stall the loop, because the next occurrence still has to be evaluated (and
+                // skipped on overlap). Each job runs on its own thread-pool thread so even a
+                // job that blocks synchronously cannot stall the loop. RunJobAsync observes all
+                // exceptions itself, so fire-and-forget is safe.
+                foreach (var job in jobs)
+                {
+                    _ = Task.Run(() => RunJobAsync(job, token), token);
                 }
             }
+        }
+        catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
+        {
+            // Clean shutdown.
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _runState, 0);
+        }
+    }
 
-            return lowestNextTimeToRun;
+    public void Stop()
+    {
+        _cts.Cancel();
+        SignalWakeUp();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Stop();
+        _cts.Dispose();
+        return ValueTask.CompletedTask;
+    }
+
+    private DateTime NowInZone()
+        => TimeZoneInfo.ConvertTimeFromUtc(_timeProvider.GetUtcNow().UtcDateTime, _timeZone);
+
+    private async Task RunJobAsync(ScheduledTask task, CancellationToken token)
+    {
+        if (!task.TryBeginRun())
+        {
+            _logger.LogWarning("Skipping job {JobId}: a previous execution is still running", task.Id);
+            CronSchedulerMetrics.JobsSkipped.Add(1);
+            return;
         }
 
-        private void RegisterLocalCancelationToken()
+        // Measure the job duration on the provider's clock so the measurement is driven by the
+        // same (possibly fake) time source the scheduler waits on.
+        var start = _timeProvider.GetUtcNow();
+        try
         {
-            _localCancellationTokenSource = new CancellationTokenSource();
-            _externalCancellationToken.Register(() => _localCancellationTokenSource.Cancel());
-        }
-
-        public void ChangeScheduleAndResetScheduler(Guid id, string cronExpression)
-        {
-            _scheduledTasks.Single(t => t.Id == id).SetCronExpression(_cronParser.Parse(cronExpression));
-
-            ResetScheduler();
-        }
-
-        public void ChangeSchedulesAndResetScheduler(IEnumerable<ScheduleItem> scheduleChanges)
-        {
-            foreach (var scheduleItem in scheduleChanges)
+            if (task.Action is { } action)
             {
-                _scheduledTasks.Single(t => t.Id == scheduleItem.Id).SetCronExpression(_cronParser.Parse(scheduleItem.CronExpression));
+                action(token);
             }
 
-            ResetScheduler();
-        }
+            if (task.ActionTask is { } actionTask)
+            {
+                await actionTask(token);
+            }
 
-        private void ResetScheduler()
+            CronSchedulerMetrics.JobsCompleted.Add(1);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            _localCancellationTokenSource.Cancel();
-
-            RegisterLocalCancelationToken();
+            _logger.LogInformation("Job {JobId} was cancelled", task.Id);
         }
-
-        public void Stop()
+        catch (Exception ex)
         {
-            _localCancellationTokenSource.Cancel();
+            CronSchedulerMetrics.JobsFailed.Add(1);
+            _logger.LogError(ex, "Failed to execute job {JobId}", task.Id);
         }
+        finally
+        {
+            var elapsed = _timeProvider.GetUtcNow() - start;
+            if (elapsed > TimeSpan.FromMinutes(1))
+            {
+                _logger.LogWarning("Job {JobId} took more than one minute", task.Id);
+            }
+
+            CronSchedulerMetrics.JobDuration.Record(elapsed.TotalSeconds, new KeyValuePair<string, object?>("jobId", task.Id.ToString()));
+            task.EndRun();
+        }
+    }
+
+    /// <summary>
+    /// Waits up to <paramref name="delay"/>. Returns <see langword="true"/> when the delay
+    /// elapsed, <see langword="false"/> when the scheduler was woken early.
+    /// </summary>
+    private async Task<bool> WaitAsync(TimeSpan delay, CancellationToken token)
+    {
+        var wakeTask = WaitForWakeAsync();
+        var delayTask = TimeProviderWait.Delay(_timeProvider, delay, token);
+        var winner = await Task.WhenAny(wakeTask, delayTask);
+
+        if (winner == delayTask)
+        {
+            await delayTask; // Throws OperationCanceledException when the token was cancelled.
+            return true;
+        }
+
+        // Woken early: observe the still-pending delay task so a later cancellation
+        // cannot surface as an unobserved task exception.
+        _ = delayTask.ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
+        return false;
+    }
+
+    private Task<bool> WaitForWakeAsync()
+    {
+        lock (_wakeLock)
+        {
+            return _wakeTcs.Task;
+        }
+    }
+
+    private void SignalWakeUp()
+    {
+        TaskCompletionSource<bool> previous;
+        lock (_wakeLock)
+        {
+            previous = _wakeTcs;
+            _wakeTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        previous.TrySetResult(true);
     }
 }
