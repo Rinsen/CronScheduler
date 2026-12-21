@@ -1,117 +1,255 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Collections.ObjectModel;
-using System.Linq;
+﻿using System.Globalization;
 
-namespace Rinsen.CronScheduler
+namespace Rinsen.CronScheduler;
+
+/// <summary>
+/// Parses cron expressions of the form:
+/// <c>minute hour day-of-month month day-of-week [year]</c>
+/// where the optional sixth field is a year (1-9999), not seconds.
+/// </summary>
+/// <remarks>
+/// Supported syntax per field:
+/// <list type="bullet">
+///   <item><description><c>*</c> — any value</description></item>
+///   <item><description><c>5</c> — a single value</description></item>
+///   <item><description><c>5,8</c> — a list of values</description></item>
+///   <item><description><c>5-8</c> — an inclusive range</description></item>
+///   <item><description><c>*/10</c> — a step over the full range</description></item>
+///   <item><description><c>5-20/5</c> — a step over a range</description></item>
+///   <item><description><c>JAN-MAR</c>, <c>MON-FRI</c> — symbolic month/day names (case-insensitive)</description></item>
+/// </list>
+/// Named shortcuts are also accepted: <c>@midnight</c>/<c>@daily</c>, <c>@hourly</c>, <c>@weekly</c>,
+/// <c>@monthly</c> and <c>@yearly</c>/<c>@annually</c>.
+/// <c>?</c>, <c>L</c>, <c>W</c> and <c>#</c> are not supported and are rejected.
+/// All values are validated at parse time; invalid expressions throw
+/// <see cref="ArgumentException"/> or <see cref="ArgumentOutOfRangeException"/>.
+/// </remarks>
+public sealed class CronParser
 {
-    public class CronParser
+    public const string Asterisk = "*";
+
+    /// <summary>
+    /// Parses <paramref name="expression"/> into a validated <see cref="CronExpression"/>
+    /// evaluated in the local time zone.
+    /// </summary>
+    /// <exception cref="ArgumentException">The expression is empty, has the wrong number of parts, or contains unsupported syntax.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">A field value is outside its valid range.</exception>
+    public static CronExpression Parse(string expression)
+        => Parse(expression, null);
+
+    /// <summary>
+    /// Parses <paramref name="expression"/> into a validated <see cref="CronExpression"/>
+    /// evaluated in <paramref name="timeZone"/> (default <see cref="TimeZoneInfo.Local"/>).
+    /// </summary>
+    /// <exception cref="ArgumentException">The expression is empty, has the wrong number of parts, or contains unsupported syntax.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">A field value is outside its valid range.</exception>
+    public static CronExpression Parse(string expression, TimeZoneInfo? timeZone)
     {
-        public const string Asterisk = "*";
-        private readonly int[] ValidMinuteSlashes = new[] { 2, 3, 4, 5, 6, 10, 12, 15, 20, 30 };
-        private readonly int[] ValidHourSlashes = { 2, 3, 4, 6, 8, 12 };
-
-        private readonly ICronDateTimeService _cronDateTimeService;
-        private readonly IReadOnlyCollection<int> _emptyCollection = new ReadOnlyCollection<int>(new int[0]);
-
-        public CronParser(ICronDateTimeService cronDateTimeService)
+        if (string.IsNullOrWhiteSpace(expression))
         {
-            _cronDateTimeService = cronDateTimeService;
+            throw new ArgumentException("Cron expression must not be null or empty.", nameof(expression));
         }
 
-        /// <summary>
-        /// minute (0 - 59) hour (0 - 23) day of the month (1 - 31) month (1 - 12) day of the week (0 - 6) (Sunday 0 to Saturday 6) Year 
-        /// </summary>
-        /// <param name="expression"></param>
-        /// <returns></returns>
-        public CronExpression Parse(string expression)
+        if (expression.TrimStart().StartsWith('@'))
         {
-            if (string.IsNullOrEmpty(expression))
+            var shortcut = ResolveShortcut(expression);
+            if (shortcut is null)
             {
-                throw new ArgumentException("Empty expression is not valid", nameof(expression));
+                throw new ArgumentException(
+                    $"Unknown cron shortcut '{expression}'. Supported: @midnight, @hourly, @daily, @weekly, @monthly, @yearly.",
+                    nameof(expression));
             }
 
-            if (expression.Contains("?") || expression.Contains("L") || expression.Contains("W") || expression.Contains("#"))
-            {
-                throw new ArgumentOutOfRangeException(nameof(expression), expression, "?, L, W and # is not supported in this implementation");
-            }
-
-            var parts = expression.Split(' ');
-            if (parts.Length > 5 && parts.Length < 6)
-            {
-                throw new ArgumentException($"Expression must have five or six parts and not {parts.Length}", nameof(expression));
-            }
-
-            var minutes = parts[0];
-            var hours = parts[1];
-            var dayOfMonth = parts[2];
-            var month = parts[3];
-            var dayOfWeek = parts[4];
-
-            string year = Asterisk;
-            if (parts.Length == 6)
-            {
-                year = parts[5];
-            }
-
-            var cronExpression = new CronExpression(_cronDateTimeService,
-                ParseString(minutes, nameof(minutes), 60, ValidMinuteSlashes),
-                ParseString(hours, nameof(hours), 24 , ValidHourSlashes),
-                ParseString(dayOfMonth, nameof(dayOfMonth), 31),
-                ParseString(month, nameof(month), 12),
-                ParseString(dayOfWeek, nameof(dayOfWeek), 6),
-                ParseString(year, nameof(year), 9999));
-
-            return cronExpression;
+            return Parse(shortcut, timeZone);
         }
 
-        private IReadOnlyCollection<int> ParseString(string data, string parameterName, int maxValue, int[] validSlashValues = null)
+        // Note: the Quartz tokens '?', 'L', 'W' and '#' are not pre-checked here because 'L' and
+        // 'W' are also letters inside valid names (JUL, WED). Instead they are rejected naturally
+        // by the field parser, which only accepts numbers and symbolic names.
+        var parts = expression.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length is < 5 or > 6)
         {
-            if (data == Asterisk)
+            throw new ArgumentException(
+                $"Cron expression must have 5 or 6 parts, but '{expression}' has {parts.Length}.",
+                nameof(expression));
+        }
+
+        var minutes = ParseField(parts[0], "minute", 0, 59, expression);
+        var hours = ParseField(parts[1], "hour", 0, 23, expression);
+        var daysOfMonth = ParseField(parts[2], "day-of-month", 1, 31, expression);
+        var months = ParseField(parts[3], "month", 1, 12, expression, ResolveMonthName);
+        var daysOfWeek = ParseField(parts[4], "day-of-week", 0, 7, expression, ResolveDayName)
+            .Select(day => day == 7 ? 0 : day)
+            .Distinct()
+            .OrderBy(day => day)
+            .ToArray();
+        var years = parts.Length == 6
+            ? ParseField(parts[5], "year", 1, 9999, expression)
+            : Array.Empty<int>();
+
+        return new CronExpression(minutes, hours, daysOfMonth, months, daysOfWeek, years, timeZone);
+    }
+
+    private static int[] ParseField(string data, string fieldName, int min, int max, string expression, Func<string, int?>? nameResolver = null)
+    {
+        if (data == Asterisk)
+        {
+            return Array.Empty<int>();
+        }
+
+        var values = new HashSet<int>();
+        foreach (var element in data.Split(','))
+        {
+            foreach (var value in ParseElement(element, fieldName, min, max, expression, nameResolver))
             {
-                return _emptyCollection;
+                values.Add(value);
+            }
+        }
+
+        return values.OrderBy(value => value).ToArray();
+    }
+
+    private static IEnumerable<int> ParseElement(string element, string fieldName, int min, int max, string expression, Func<string, int?>? nameResolver)
+    {
+        var step = 1;
+        var range = element;
+
+        var slashIndex = element.IndexOf('/');
+        if (slashIndex >= 0)
+        {
+            range = element[..slashIndex];
+            if (!TryParseInt(element[(slashIndex + 1)..], out var parsedStep) || parsedStep < 1)
+            {
+                throw new ArgumentException(
+                    $"Invalid step in '{element}' for {fieldName} in '{expression}'. A step must be a positive integer.",
+                    nameof(expression));
             }
 
-            if (data.Contains('-'))
-            {
-                var dataRange = data.Split('-');
-                var start = int.Parse(dataRange[0]);
-                var end = int.Parse(dataRange[1]);
+            step = parsedStep;
+        }
 
-                return Enumerable.Range(start, end - start + 1).ToArray();
+        int start;
+        int end;
+
+        if (range == Asterisk)
+        {
+            if (slashIndex < 0)
+            {
+                throw new InvalidOperationException("A bare '*' is handled by the caller.");
             }
 
-            if (data.Contains('/') && validSlashValues != null)
+            start = min;
+            end = max;
+        }
+        else
+        {
+            var dashIndex = range.IndexOf('-');
+            if (dashIndex >= 0)
             {
-                var dataSlash = data.Split('/');
-
-                if (!dataSlash[0].Equals(Asterisk))
-                    throw new ArgumentOutOfRangeException(parameterName, dataSlash[0], "First part in Slash expression must be Asterisk");
-
-                var range = int.Parse(dataSlash[1]);
-
-                if (!validSlashValues.Contains(range))
-                    throw new ArgumentOutOfRangeException(parameterName, range, $"Only {string.Join(",", validSlashValues)} is valid");
-
-                var slashRangeResult = new List<int>();
-                var iterator = 0;
-                while (iterator < maxValue)
+                if (!TryParseValue(range[..dashIndex], nameResolver, out var parsedStart) ||
+                    !TryParseValue(range[(dashIndex + 1)..], nameResolver, out var parsedEnd))
                 {
-                    slashRangeResult.Add(iterator);
-                    iterator += range;
+                    throw new ArgumentException(
+                        $"Invalid range '{range}' for {fieldName} in '{expression}'.",
+                        nameof(expression));
                 }
-                return slashRangeResult;
+
+                start = parsedStart;
+                end = parsedEnd;
             }
-
-            var dataParts = data.Split(',');
-
-            var result = new List<int>(dataParts.Length);
-            foreach (var dataItem in dataParts)
+            else
             {
-                result.Add(int.Parse(dataItem));
-            }
+                if (slashIndex >= 0)
+                {
+                    throw new ArgumentException(
+                        $"A step can only be applied to '*' or a range, not to '{element}' ({fieldName} in '{expression}').",
+                        nameof(expression));
+                }
 
-            return result;
+                if (!TryParseValue(range, nameResolver, out var parsedValue))
+                {
+                    throw new ArgumentException(
+                        $"Invalid {fieldName} value '{range}' in '{expression}'.",
+                        nameof(expression));
+                }
+
+                start = end = parsedValue;
+            }
         }
+
+        if (start < min || start > max || end < min || end > max)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(expression),
+                $"The {fieldName} value in '{element}' must be between {min} and {max}.");
+        }
+
+        if (start > end)
+        {
+            throw new ArgumentException(
+                $"Reversed range '{element}' for {fieldName} in '{expression}'.",
+                nameof(expression));
+        }
+
+        for (var value = start; value <= end; value += step)
+        {
+            yield return value;
+        }
+    }
+
+    private static bool TryParseInt(string text, out int value)
+        => int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+
+    /// <summary>
+    /// Parses a numeric value, or falls back to a symbolic name (e.g. <c>JAN</c>, <c>MON</c>) when
+    /// <paramref name="nameResolver"/> is supplied and recognizes it.
+    /// </summary>
+    private static bool TryParseValue(string text, Func<string, int?>? nameResolver, out int value)
+    {
+        if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+        {
+            return true;
+        }
+
+        if (nameResolver is not null && nameResolver(text) is { } resolved)
+        {
+            value = resolved;
+            return true;
+        }
+
+        value = 0;
+        return false;
+    }
+
+    private static readonly Dictionary<string, int> MonthNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["JAN"] = 1, ["FEB"] = 2, ["MAR"] = 3, ["APR"] = 4, ["MAY"] = 5, ["JUN"] = 6,
+        ["JUL"] = 7, ["AUG"] = 8, ["SEP"] = 9, ["OCT"] = 10, ["NOV"] = 11, ["DEC"] = 12,
+    };
+
+    private static readonly Dictionary<string, int> DayNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["SUN"] = 0, ["MON"] = 1, ["TUE"] = 2, ["WED"] = 3, ["THU"] = 4, ["FRI"] = 5, ["SAT"] = 6,
+    };
+
+    private static int? ResolveMonthName(string name)
+        => MonthNames.TryGetValue(name, out var value) ? value : null;
+
+    private static int? ResolveDayName(string name)
+        => DayNames.TryGetValue(name, out var value) ? value : null;
+
+    /// <summary>Maps a named shortcut (e.g. <c>@daily</c>) to its equivalent 5-field expression, or <c>null</c> when unknown.</summary>
+    private static string? ResolveShortcut(string expression)
+    {
+        var name = expression.AsSpan(1).Trim().ToString().ToLowerInvariant();
+        return name switch
+        {
+            "midnight" or "daily" => "0 0 * * *",
+            "hourly" => "0 * * * *",
+            "weekly" => "0 0 * * 0",
+            "monthly" => "0 0 1 * *",
+            "yearly" or "annually" => "0 0 1 1 *",
+            _ => null,
+        };
     }
 }

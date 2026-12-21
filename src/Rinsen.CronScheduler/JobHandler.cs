@@ -1,89 +1,178 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
-using System;
-using System.Collections.Generic;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
-namespace Rinsen.CronScheduler
+namespace Rinsen.CronScheduler;
+
+/// <summary>
+/// Runs a single <see cref="ICronJob"/> on a cron schedule, resolving the job from a
+/// <em>fresh DI scope per execution</em>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The current time is read from a <see cref="TimeProvider"/> and interpreted as wall-clock time
+/// in <see cref="TimeZone"/> (default <see cref="TimeZoneInfo.Local"/>).
+/// </para>
+/// <para>
+/// When <typeparamref name="T"/> is registered in the DI container it is resolved from the
+/// per-execution scope; otherwise the <see cref="ICronJob"/> instance supplied to the
+/// constructor is used.
+/// </para>
+/// </remarks>
+public sealed class JobHandler : IAsyncDisposable
 {
-    public class JobHandler
+    private readonly object _gate = new();
+    private readonly ICronJob _cronJob;
+    private readonly IServiceScopeFactory _serviceScopeFactory;
+    private readonly TimeProvider _timeProvider;
+    private readonly TimeZoneInfo _timeZone;
+    private readonly ILogger<JobHandler> _logger;
+
+    private CronExpression _expression;
+    private CancellationTokenSource? _cts;
+    private Task? _loop;
+
+    public JobHandler(
+        Guid jobId,
+        ICronJob cronJob,
+        string cronExpression,
+        IServiceScopeFactory serviceScopeFactory,
+        TimeProvider? timeProvider = null,
+        TimeZoneInfo? timeZone = null,
+        ILogger<JobHandler>? logger = null)
     {
-        public Guid JobId { get; }
+        ArgumentNullException.ThrowIfNull(cronJob);
+        ArgumentNullException.ThrowIfNull(serviceScopeFactory);
 
-        private Type _type;
-        private ICronJob _cronJob;
-        private readonly IServiceScopeFactory _serviceScopeFactory;
-        private Task _runningTask;
+        JobId = jobId;
+        _cronJob = cronJob;
+        _serviceScopeFactory = serviceScopeFactory;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _timeZone = timeZone ?? TimeZoneInfo.Local;
+        _logger = logger ?? NullLogger<JobHandler>.Instance;
+        _expression = CronParser.Parse(cronExpression);
+    }
 
-        private CancellationTokenSource _cancellationTokenSource;
+    public Guid JobId { get; }
 
-        private CronExpression _cronExpression;
-        private CronParser _cronParser;
-
-        public JobHandler(Guid jobId, ICronJob cronJob, string cronExpression, IServiceScopeFactory serviceScopeFactory)
+    /// <summary>True while the job loop is running.</summary>
+    public bool IsRunning
+    {
+        get
         {
-            JobId = jobId;
-            _cronJob = cronJob;
-            _serviceScopeFactory = serviceScopeFactory;
-            _cronParser = new CronParser(new CronDateTimeService());
-            _cronExpression = _cronParser.Parse(cronExpression);
-        }
-
-        public void Create<T>() where T : ICronJob
-        {
-            _type = typeof(T);
-
-            _cancellationTokenSource = new CancellationTokenSource();
-
-            _runningTask = Task.Run(async () =>
+            lock (_gate)
             {
-                await RunCronJob<T>();
+                return _loop is not null && !_loop.IsCompleted;
             }
-            , _cancellationTokenSource.Token);
+        }
+    }
+
+    /// <summary>Starts the job loop. The job is resolved as <typeparamref name="T"/> from a fresh scope per execution.</summary>
+    public Task StartAsync<T>(CancellationToken cancellationToken = default) where T : ICronJob
+    {
+        lock (_gate)
+        {
+            if (_loop is not null && !_loop.IsCompleted)
+            {
+                throw new InvalidOperationException("The job handler is already running.");
+            }
+
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _loop = RunLoopAsync<T>(_cts.Token);
+            return _loop;
+        }
+    }
+
+    /// <summary>Stops the job loop and waits for the current execution to finish. Safe to call from any thread.</summary>
+    public async Task StopAsync()
+    {
+        CancellationTokenSource? cts;
+        Task? loop;
+        lock (_gate)
+        {
+            cts = _cts;
+            loop = _loop;
+            _cts = null;
+            _loop = null;
         }
 
-        private async Task RunCronJob<T>() where T : ICronJob
+        cts?.Cancel();
+
+        if (loop is not null)
         {
-            using (var serviceScope = _serviceScopeFactory.CreateScope())
+            try
             {
-                _cronJob = serviceScope.ServiceProvider.GetService<T>();
+                await loop;
+            }
+            catch (OperationCanceledException)
+            {
+                // Clean shutdown.
+            }
+        }
 
-                while (!_cancellationTokenSource.Token.IsCancellationRequested)
+        cts?.Dispose();
+    }
+
+    /// <summary>Stops the current loop, applies a new cron expression and starts again.</summary>
+    public async Task ChangeScheduleAsync<T>(string cronExpression) where T : ICronJob
+    {
+        await StopAsync();
+
+        lock (_gate)
+        {
+            _expression = CronParser.Parse(cronExpression);
+            _cts = new CancellationTokenSource();
+            _loop = RunLoopAsync<T>(_cts.Token);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync();
+    }
+
+    private async Task RunLoopAsync<T>(CancellationToken token) where T : ICronJob
+    {
+        while (!token.IsCancellationRequested)
+        {
+            var now = NowInZone();
+            var next = _expression.GetNextTimeToRun(now);
+            if (next is not { } nextValue)
+            {
+                _logger.LogInformation("Job {JobId} has no more scheduled occurrences; stopping", JobId);
+                return;
+            }
+
+            var delay = nextValue - now;
+            if (delay > TimeSpan.Zero)
+            {
+                try
                 {
-                    var timeToNext = _cronExpression.GetTimeToNext();
-
-                    if (!timeToNext.HasValue)
-                    {
-                        return;
-                    }
-
-                    await Task.Delay((int)timeToNext.Value.TotalMilliseconds, _cancellationTokenSource.Token);
-
-                    await _cronJob.RunJob(_cancellationTokenSource.Token);
+                    await TimeProviderWait.Delay(_timeProvider, delay, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
                 }
             }
+
+            await using var scope = _serviceScopeFactory.CreateAsyncScope();
+            var job = scope.ServiceProvider.GetService<T>() ?? _cronJob;
+            try
+            {
+                await job.RunJob(token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Job {JobId} failed", JobId);
+            }
         }
-
-        public void ChangeSchedule<T>(string cronString) where T : ICronJob
-        {
-            Stop();
-
-            _cronExpression = _cronParser.Parse(cronString);
-
-            Create<T>();
-        }
-
-
-        public void Stop()
-        {
-            _cancellationTokenSource.Cancel();
-
-            _runningTask.Wait(); // Really safe to do this??!!
-
-            _cancellationTokenSource.Dispose();
-        }
-
-
     }
+
+    private DateTime NowInZone()
+        => TimeZoneInfo.ConvertTimeFromUtc(_timeProvider.GetUtcNow().UtcDateTime, _timeZone);
 }

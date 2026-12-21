@@ -1,14 +1,6 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Text;
+﻿namespace Rinsen.CronScheduler;
 
-namespace Rinsen.CronScheduler
-{
-    public class ScheduleItem
-    {
-        public Guid Id { get; set; }
-
-        public string CronExpression { get; set; }
-
-    }
-}
+/// <summary>
+/// A change to an existing scheduled task, used with <see cref="IScheduler.ChangeSchedules"/>.
+/// </summary>
+public sealed record ScheduleItem(Guid Id, string CronExpression);
